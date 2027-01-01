@@ -48,7 +48,9 @@ def main():
         if args.speaker_count:command+=['--speaker-count',str(args.speaker_count)]
     if args.vocabulary_file:command+=['--vocabulary-file',args.vocabulary_file]
     try:
-        subprocess.run(command,check=True)
+        # The recognizer has already printed its reason: a traceback would only push it out of sight.
+        code=subprocess.run(command).returncode
+        if code:raise SystemExit(code if code>0 else 1)
     finally:
         if args.vocabulary_file and Path(args.vocabulary_file) == out/'vocabulary.json':
             (out/'vocabulary.json').unlink(missing_ok=True)

@@ -23,7 +23,7 @@ function setup(options = {}) {
           if(options.disconnected && (!options.onlyFirstDisconnected || launches.length===1)) throw new Error('disconnected');
           return {status:'exited',exitCode:options.failPrimary && launches.length===1 ? 1 : 0};
         },
-        output:async()=>({exitCode:1,chunks:[]}),
+        output:async()=>({exitCode:1,chunks:options.failChunks ?? []}),
         close:async args=>closed.push(args),
       },
     },
@@ -123,6 +123,18 @@ test('confirmed process failure switches to a ready caller service',async()=>{
   try {
     await until(async()=>(await s.rpc.status({jobId:r.jobId})).state==='completed');
     assert.equal(s.launches.length,2);assert.equal((await s.rpc.status({jobId:r.jobId})).serviceHostId,'tru-id');
+  } finally {ctrl.abort();await running;}
+});
+test('a failed recognition says why in plain words',async()=>{
+  const bytes=Buffer.from('[transcribe] движок: gigaam\r\n[transcribe] движок gigaam не справился: RuntimeError: модель не найдена\r\n');
+  // The terminal may cut a chunk in the middle of a letter.
+  const failChunks=[bytes.subarray(0,14),bytes.subarray(14)].map(b=>({dataBase64:b.toString('base64')}));
+  const s=setup({failPrimary:true,failChunks});const ctrl=new AbortController();
+  const r=await s.rpc.submit({...input,service:'mac',fallback:[]});
+  const running=s.worker.start(ctrl.signal);
+  try {
+    await until(async()=>(await s.rpc.status({jobId:r.jobId})).state==='failed');
+    assert.match((await s.rpc.status({jobId:r.jobId})).error,/last attempt: \[transcribe\] движок gigaam не справился: RuntimeError: модель не найдена$/);
   } finally {ctrl.abort();await running;}
 });
 test('existing destination is rejected and is never overwritten',async()=>{

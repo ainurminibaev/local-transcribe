@@ -21,6 +21,7 @@ CFG = json.load(open(os.path.join(HERE, "config.json"), encoding="utf-8"))
 WHISPER_MODEL = os.path.expanduser(CFG["whisper"]["model"])
 WHISPER_BIN = CFG["whisper"]["bin"]
 SR = 16000
+NO_SPEECH = "Распознанной речи в записи нет."
 
 def to_wav(src):
     """ffmpeg -> 16k mono PCM wav во временный файл. Возвращает путь."""
@@ -41,6 +42,8 @@ def gigaam(wav, vocabulary=()):
         y = y.mean(axis=1)
     pieces, _, timed = gigaam_tokens(y, vocabulary)
     words = list(timed_words(pieces, timed))
+    if not words:
+        return ""
     gaps = transcript_gaps(words, (), len(y) / SR)
     if not gaps:
         return " ".join(word for _, _, word in words)
@@ -70,7 +73,7 @@ def main():
     vocabulary = json.loads(Path(args.vocabulary_file).read_text()) if args.vocabulary_file else []
     order = [args.engine]  # Альтернативный движок выбирается только явно.
     wav = to_wav(args.audio)
-    text, used = "", None
+    text, used, reason = "", None, "движок недоступен"
     try:
         for eng in order:
             if eng == "rev.ai":   # доступен только через MCP -> сигнал ассистенту
@@ -78,16 +81,16 @@ def main():
             try:
                 fn = {"gigaam": lambda path: gigaam(path, vocabulary), "whisper": whisper}[eng]
                 sys.stderr.write(f"[transcribe] движок: {eng}\n")
-                text = fn(wav)
-                if text and len(text) > 20:
-                    used = eng; break
+                # Короткая реплика («да») – тоже результат; пустой ответ – запись без речи, а не сбой.
+                text = fn(wav).strip() or NO_SPEECH
+                used = eng; break
             except Exception as e:
-                sys.stderr.write(f"[transcribe] {eng} не сработал: {e}\n")
+                reason = f"{type(e).__name__}: {e}".replace("\n", " ")
     finally:
         os.remove(wav)  # чистим временный wav
 
     if not used:
-        sys.stderr.write("[transcribe] выбранный движок не справился; автоматической замены нет\n")
+        sys.stderr.write(f"[transcribe] движок {args.engine} не справился: {reason}\n")
         sys.exit(2)
 
     if args.out:

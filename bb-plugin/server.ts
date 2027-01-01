@@ -14,6 +14,12 @@ function within(root, entry) {
   return delta !== '..' && !delta.startsWith('..' + path.sep) && !path.isAbsolute(delta);
 }
 
+/** The recognizer's own reason from the end of its terminal, as one readable line. */
+function terminalReason(output) {
+  const text = Buffer.concat((output?.chunks ?? []).map(c => Buffer.from(c.dataBase64 ?? '', 'base64'))).toString('utf8');
+  const lines = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split(/[\r\n]+/).map(l => l.trim()).filter(Boolean);
+  return (lines.findLast(l => l.includes('не справился:')) ?? lines.at(-1))?.slice(0, 500) ?? null;
+}
 const READY_PROBE_MS = 60 * 60_000;
 export default function plugin(bb) {
   const settings = bb.settings.define({
@@ -211,7 +217,8 @@ export default function plugin(bb) {
       job.workerRetryAt=Date.now()+5000;job.waitingForWorker=true;await save(job);return;
     }
     if (!service) {
-      job.state = 'failed'; job.error = 'No ready service in the requested primary/fallback policy';
+      const last = job.attempts.findLast(a => a.terminalId)?.error;
+      job.state = 'failed'; job.error = 'No ready service in the requested primary/fallback policy' + (last ? `; last attempt: ${last}` : '');
       await save(job); return;
     }
     delete job.workerRetryAt;delete job.waitingForWorker;
@@ -291,7 +298,7 @@ export default function plugin(bb) {
       }
       if (terminal.exitCode !== 0) {
         const output = await bb.sdk.terminals.output({ terminalId: job.terminalId, tailBytes: 4000 }).catch(() => null);
-        return failAttempt(job, JSON.stringify(output ?? { exitCode: terminal.exitCode }));
+        return failAttempt(job, terminalReason(output) ?? `Recognition stopped with exit code ${terminal.exitCode}`);
       }
       try {
         const encoded = await host.call('read', { path: job.workPath + '/result.json', offset: 0, size: 65536 }, { hostId: job.serviceHostId });
