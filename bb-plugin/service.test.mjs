@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import plugin from './dist/server.js';
 
 function setup(options = {}) {
-  const store = new Map(); let rpc, worker;
+  const store = new Map(); let rpc, worker, environments; const probes = [];
   const launches = [], closed = [], vocabularyWrites = [], vocabularyReads = [];
   const machines = [{id:'mac-id',name:'MacBook',status:'connected'}, {id:'tru-id',name:'Tru',status:'connected'}];
   const api = {
@@ -39,6 +39,7 @@ function setup(options = {}) {
       }
       if(method==='lease')return true;
       if(method==='localCopy'){if(options.existing)throw new Error('Target already exists');return {path:args.target,size:3,sha256:'digest'};}
+      if(method==='probe') probes.push(hostId);
       if(method==='probe') return {contextVocabulary:!!options.contextVocabulary,ready:hostId==='mac-id'||!!options.truReady,device:hostId==='mac-id'?'mps':'cpu',platform:hostId==='mac-id'?'Darwin':'Linux',missing:hostId==='mac-id'||options.truReady?[]:['model missing']};
       if(method==='infoMaybe')return null;
       if(method==='info')return {size:3,sha256:'digest'};
@@ -51,10 +52,10 @@ function setup(options = {}) {
     rpc:{register:(_contract,handlers)=>rpc=handlers},
     http:{route:()=>{}},
     agents:{registerTool:()=>{},contributeInstructions:()=>{}},
-    background:{service:(name,handler)=>{if(name==='transcription-jobs')worker=handler;}},log:{error:error=>{throw new Error(error)},warn:()=>{}},
+    background:{service:(name,handler)=>{if(name==='transcription-jobs')worker=handler;if(name==='worker-environments')environments=handler;}},log:{error:error=>{throw new Error(error)},warn:()=>{}},
   };
   plugin(api);
-  return {rpc,launches,closed,store,worker,vocabularyWrites,vocabularyReads};
+  return {rpc,launches,closed,store,worker,environments,probes,vocabularyWrites,vocabularyReads};
 }
 async function until(check, limit=10000) {
   const end = Date.now()+limit;
@@ -62,6 +63,26 @@ async function until(check, limit=10000) {
   throw new Error('Timed out waiting for job state');
 }
 const input = {inputPath:'/input.wav',outputPath:'/out.txt',threadId:'caller'};
+
+test('the background loop probes a ready worker once an hour; people and jobs get a fresh answer', async t=>{
+  t.mock.timers.enable({apis:['Date'],now:1_000_000});
+  const fixture=setup();
+  const count=id=>fixture.probes.filter(x=>x===id).length;
+  // Each start makes one pass at once; stopping it skips the 30 s pause.
+  const passes=async n=>{for(let i=0;i<n;i++){
+    const controller=new AbortController();const before=count('tru-id');
+    const loop=fixture.environments.start(controller.signal);
+    await until(()=>count('tru-id')>before);controller.abort();await loop;
+    t.mock.timers.tick(30_000);
+  }};
+  await passes(100);
+  assert.equal(count('tru-id'),100,'a worker that is not ready is checked on every pass');
+  assert.equal(count('mac-id'),1,'50 minutes: one check');
+  await passes(30);
+  assert.equal(count('mac-id'),2,'checked again after an hour');
+  await fixture.rpc.services(null);
+  assert.equal(count('mac-id'),3,'a person gets a fresh answer');
+});
 
 test('self resolves to the invoking thread host and default fallback is explicit', async()=>{
   const s=setup();const result=await s.rpc.submit(input);

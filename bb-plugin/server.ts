@@ -14,6 +14,7 @@ function within(root, entry) {
   return delta !== '..' && !delta.startsWith('..' + path.sep) && !path.isAbsolute(delta);
 }
 
+const READY_PROBE_MS = 60 * 60_000;
 export default function plugin(bb) {
   const settings = bb.settings.define({
     leaseSeconds: { type: 'number', label: 'Executor lease timeout (seconds)', default: 120, experimental_schema: z.number().int().min(30).max(240) },
@@ -34,7 +35,10 @@ export default function plugin(bb) {
     if (previous?.state === 'cancelled' && job.state !== 'cancelled') return;
     await kv.set('job:' + job.id, { ...job, updatedAt: Date.now() });
   };
-  async function services() {
+  // A probe starts Python on the worker: the background loop reuses a good answer for an hour.
+  // Jobs and people always get a fresh one; a worker that is not ready is never remembered.
+  const readyProbes = new Map();
+  async function services({ background = false } = {}) {
     const config = await settings.get();
     const [machines, projects] = await Promise.all([bb.sdk.hosts.list(), bb.sdk.projects.list()]);
     const registered = z.array(z.string()).parse(JSON.parse(config.workerHosts));
@@ -47,10 +51,17 @@ export default function plugin(bb) {
         repoPath: source?.path ?? null, ready: false, device: null,
         busy: jobs.some(j => j?.serviceHostId === machine.id && ['preparing','running','returning'].includes(j.state)) };
       if (!source && !registered.includes(machine.id)) return { ...base, missing: ['Worker is not registered; add it to workerHosts or the project sources'] };
-      if (!base.connected) return { ...base, missing: ['Machine is disconnected'] };
+      if (!base.connected) { readyProbes.delete(machine.id); return { ...base, missing: ['Machine is disconnected'] }; }
       try {
         const runtime = await host.call('runtime', {}, { hostId: machine.id });
-        const probe = await host.call('probe', { repoPath: runtime.runtimePath, python: runtime.managedPython ?? 'auto', ...(source ? {legacySourcePath:source.path} : {}) }, { hostId: machine.id });
+        const key = `${runtime.runtimePath}|${runtime.managedPython ?? ''}`;
+        const known = readyProbes.get(machine.id);
+        const reuse = background && known?.key === key && Date.now() - known.at < READY_PROBE_MS;
+        const probe = reuse ? known.probe : await host.call('probe', { repoPath: runtime.runtimePath, python: runtime.managedPython ?? 'auto', ...(source ? {legacySourcePath:source.path} : {}) }, { hostId: machine.id });
+        if (!reuse) {
+          if (runtime.managedPython && probe.ready) readyProbes.set(machine.id, { key, probe, at: Date.now() });
+          else readyProbes.delete(machine.id);
+        }
         const setup = await kv.get('setup:'+machine.id+':'+runtime.requirementsHash);
         return { ...base, ...runtime, ...probe, sourcePath:source?.path ?? null, repoPath:runtime.runtimePath,
           ready:!!runtime.managedPython && probe.ready,
@@ -331,8 +342,8 @@ export default function plugin(bb) {
     job.state = 'returning'; job.deliveryRetryAt = Date.now(); job.deliveryDeadlineAt = Date.now() + 600000;
     delete job.error; await save(job); return { jobId, state: job.state };
   }
-  async function prepareWorkers({force=false}={}) {
-    const list = await services();
+  async function prepareWorkers({force=false,background=false}={}) {
+    const list = await services({background});
     for (const service of list) {
       if (!service.connected || !service.runtimePath || !service.needsSetup || service.busy) continue;
       const key='setup:'+service.hostId+':'+service.requirementsHash;
@@ -358,7 +369,7 @@ export default function plugin(bb) {
         setup.terminalId=terminal.id;setup.status='installing';await kv.set(key,setup);
       } catch(error) {setup.status='unknown';setup.error=String(error);await kv.set(key,setup);}
     }
-    return services();
+    return background ? list : services(); // the loop does not read the answer: no second probe
   }
   async function migrationSnapshot() {
     migrationPaused=true;
@@ -378,7 +389,7 @@ export default function plugin(bb) {
     await settings.experimental_set(recoverableSettings);migrationPaused=false;
     return {restored:snapshot.entries.length};
   }
-  bb.rpc.register(rpcContract, { migrationSnapshot, migrationRestore, services, submit, status, copy, cancel, retryDelivery, prepareWorkers }, {
+  bb.rpc.register(rpcContract, { migrationSnapshot, migrationRestore, services: () => services(), submit, status, copy, cancel, retryDelivery, prepareWorkers: ({ force }) => prepareWorkers({ force }) }, {
     experimental_discoverable: true,
     experimental_description: 'Local transcription service discovery, queued jobs with caller-defined primary/fallback hosts, status and binary transfer.',
   });
@@ -412,7 +423,7 @@ export default function plugin(bb) {
   }});
   bb.background.service('worker-environments',{async start(signal) {
     while(!signal.aborted) {
-      try {if((await settings.get()).autoSetup)await prepareWorkers();}catch(error){bb.log.warn(String(error));}
+      try {if((await settings.get()).autoSetup)await prepareWorkers({background:true});}catch(error){bb.log.warn(String(error));}
       try {await delay(30000,undefined,{signal});}catch{break;}
     }
   }});
