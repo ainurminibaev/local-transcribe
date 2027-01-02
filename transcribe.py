@@ -36,18 +36,22 @@ def to_wav(src):
 
 def gigaam(wav, vocabulary=()):
     import soundfile as sf
-    from diarize import gigaam_tokens, render_transcript, timed_words, transcript_gaps
+    from diarize import gigaam_tokens, language_entries, render_transcript, timed_words, transcript_gaps
+    from language_routing import recognize
     y, _ = sf.read(wav, dtype="float32")
     if y.ndim > 1:
         y = y.mean(axis=1)
-    pieces, _, timed = gigaam_tokens(y, vocabulary)
-    words = list(timed_words(pieces, timed))
+    def russian_words(samples):
+        pieces, _, timed = gigaam_tokens(samples, vocabulary)
+        return timed_words(pieces, timed)
+
+    words, markers = recognize(y, SR, russian_words)
     if not words:
-        return ""
+        notices = [notice for _, notice in language_entries(markers)]
+        return "\n".join([*notices, NO_SPEECH])
     gaps = transcript_gaps(words, (), len(y) / SR)
-    if not gaps:
-        return " ".join(word for _, _, word in words)
-    parts = [(start, word) for start, _, word in words]
+    parts = [(start, "\n" + label + "\n") for start, label in language_entries(markers)]
+    parts += [(start, word) for start, _, word in words]
     parts += [(gap["start"], "\n" + render_transcript([], [gap]) + "\n") for gap in gaps]
     return " ".join(part for _, part in sorted(parts, key=lambda item: item[0])).strip()
 

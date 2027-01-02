@@ -219,8 +219,13 @@ def transcript_gaps(words, speech, duration):
     return gaps
 
 
-def render_transcript(turns, gaps=()):
-    entries = []
+def language_entries(markers):
+    return [(start, f"[{mmss(start)}–{mmss(end)}] {label}")
+            for start, end, label in markers]
+
+
+def render_transcript(turns, gaps=(), language_markers=()):
+    entries = language_entries(language_markers)
     for turn in turns:
         speaker = turn["speaker"]
         label = f"Speaker {speaker}" if speaker is not None else "Говорящий неясен"

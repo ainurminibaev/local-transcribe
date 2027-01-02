@@ -87,23 +87,31 @@ def main():
         fingerprint=audio_fingerprint(y)
         import hashlib
         vocabulary_digest = hashlib.sha256(json.dumps(vocabulary, ensure_ascii=False).encode()).hexdigest()
-        if cache and cache.is_file():
-            data=json.loads(cache.read_text())
-            if (data['audioSha256'], data['config'], data.get('vocabularySha256')) != (fingerprint, D.CFG['gigaam'], vocabulary_digest):
-                raise ValueError('ASR cache does not match this recording/configuration')
-            id2tok={int(k):v for k,v in data['pieces'].items()};toks=data['tokens']
-            sys.stderr.write('[diarize_ms] reuse cached ASR tokens\n')
-        else:
-            id2tok, _, toks = D.gigaam_tokens(y, vocabulary)
-            if cache:
-                cache.parent.mkdir(parents=True,exist_ok=True)
-                temporary=cache.with_suffix('.json.part')
-                temporary.write_text(json.dumps({'audioSha256':fingerprint,'vocabularySha256':vocabulary_digest,'config':D.CFG['gigaam'],'pieces':id2tok,'tokens':toks},ensure_ascii=False,default=lambda value:value.item()))
-                temporary.replace(cache)
-        words = list(D.timed_words(id2tok, toks))
+        from language_routing import recognize
+
+        def russian_words(samples):
+            if samples is not y:
+                pieces, _, tokens = D.gigaam_tokens(samples, vocabulary)
+                return D.timed_words(pieces, tokens)
+            if cache and cache.is_file():
+                data=json.loads(cache.read_text())
+                if (data['audioSha256'], data['config'], data.get('vocabularySha256')) != (fingerprint, D.CFG['gigaam'], vocabulary_digest):
+                    raise ValueError('ASR cache does not match this recording/configuration')
+                id2tok={int(k):v for k,v in data['pieces'].items()};toks=data['tokens']
+                sys.stderr.write('[diarize_ms] reuse cached ASR tokens\n')
+            else:
+                id2tok, _, toks = D.gigaam_tokens(samples, vocabulary)
+                if cache:
+                    cache.parent.mkdir(parents=True,exist_ok=True)
+                    temporary=cache.with_suffix('.json.part')
+                    temporary.write_text(json.dumps({'audioSha256':fingerprint,'vocabularySha256':vocabulary_digest,'config':D.CFG['gigaam'],'pieces':id2tok,'tokens':toks},ensure_ascii=False,default=lambda value:value.item()))
+                    temporary.replace(cache)
+            return D.timed_words(id2tok, toks)
+
+        words, markers = recognize(y, D.SR, russian_words)
         turns = D.word_turns(segs, words)
         gaps = D.transcript_gaps(words, segs, len(y) / D.SR)
-        text = D.render_transcript(turns, gaps)
+        text = D.render_transcript(turns, gaps, markers)
         nspk = len({turn["speaker"] for turn in turns if turn["speaker"] is not None})
     finally:
         os.remove(wav)
